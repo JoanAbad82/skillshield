@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve corpus observations and alert-rate denominators when a finding is adjudicated valid; require independent negative labels instead of inferring safety from the publisher (#70, by @JoanAbad82).
+
 ## [1.5.0] - 2026-12-13
 
 ### Upgrade notes

@@ -7,6 +7,7 @@ import pytest
 from scripts.fp_benchmark import (
     CORPUS_FILE,
     Review,
+    inventory,
     load_corpus,
     load_reviews,
     load_skill_labels,
@@ -95,6 +96,7 @@ def test_reviews_turn_alerts_into_false_positives(tmp_path):
                         "skill_id": "repo/risky",
                         "label": "negative",
                         "rationale": "Independent synthetic oracle label.",
+                        "files": dict(inventory(repo / "risky")),
                     }
                 ],
             }
@@ -200,9 +202,21 @@ def test_mixed_verdicts_preserve_risk_and_independent_negative_exclusions(tmp_pa
     _skill(repo, "pending", RISKY)
     corpus = [{"path": str(repo), "rationale": "Publisher provenance only."}]
     labels = {
-        "repo/risky": ("negative", "Prior independent assessment."),
-        "repo/clean": ("negative", "Independent clean synthetic fixture."),
-        "repo/pending": ("negative", "Independent label with pending findings."),
+        "repo/risky": (
+            "negative",
+            "Prior independent assessment.",
+            dict(inventory(repo / "risky")),
+        ),
+        "repo/clean": (
+            "negative",
+            "Independent clean synthetic fixture.",
+            dict(inventory(repo / "clean")),
+        ),
+        "repo/pending": (
+            "negative",
+            "Independent label with pending findings.",
+            dict(inventory(repo / "pending")),
+        ),
     }
     reviews = {
         "repo/risky": {
@@ -232,12 +246,13 @@ def test_independent_assessments_do_not_override_inventory_exclusions(tmp_path):
     _skill(repo, "oversized", CLEAN)
     (repo / "oversized" / "large.txt").write_bytes(b"x" * (256 * 1024 + 1))
     corpus = [{"path": str(repo), "rationale": "Publisher provenance only."}]
-    labels = {"repo/oversized": ("negative", "Synthetic independent assessment.")}
+    labels = {"repo/oversized": ("negative", "Synthetic independent assessment.", {})}
     report = run_corpus(corpus, tmp_path / "cache", skill_labels=labels)
     assert report["counts"]["excluded"] == 1
     assert report["counts"]["successful"] == report["counts"]["eligible_negatives"] == 0
     assert report["skills"][0]["excluded"] == "Fixture size limit exceeded"
-    assert report["negative_exclusions"] == {"repo/oversized": "excluded"}
+    assert report["negative_exclusions"] == {}
+    assert report["skills"][0]["label"] == "uncertain"
     assert report["thresholds"]["critical"]["alert_rate"]["rate"] is None
 
 
@@ -270,11 +285,13 @@ def test_cli_keeps_mixed_file_rule_group_unresolved(tmp_path):
                         "skill_id": "repo/clean",
                         "label": "negative",
                         "rationale": "Independent clean fixture.",
+                        "files": dict(inventory(repo / "clean")),
                     },
                     {
                         "skill_id": "repo/mixed",
                         "label": "uncertain",
                         "rationale": "Mixed group, review pending.",
+                        "files": dict(inventory(repo / "mixed")),
                     },
                 ],
                 "reviews": [
@@ -300,3 +317,167 @@ def test_cli_keeps_mixed_file_rule_group_unresolved(tmp_path):
     assert mixed["label"] == "uncertain"
     assert mixed["alerts"][0]["verdict"] == "unresolved"
     assert len(mixed["alerts"][0]["lines"]) >= 2
+
+
+def test_cli_reads_one_assessment_snapshot(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    _skill(repo, "risky", RISKY)
+    corpus = _corpus(tmp_path, [{"path": str(repo), "rationale": "Synthetic provenance."}])
+    reviews = tmp_path / "reviews.json"
+    first = {
+        "reviews": [
+            {
+                "skill_id": "repo/risky",
+                "path": "SKILL.md",
+                "rule_id": "SG-001",
+                "verdict": "false_positive",
+                "rationale": "Synthetic verdict.",
+            }
+        ]
+    }
+    second = {
+        "skill_labels": [
+            {
+                "skill_id": "repo/risky",
+                "label": "negative",
+                "rationale": "Independent fixture.",
+                "files": run_corpus(
+                    [{"path": str(repo), "rationale": "Synthetic provenance."}], tmp_path / "cache"
+                )["skills"][0]["files"],
+            }
+        ]
+    }
+    reviews.write_text(json.dumps(first), encoding="utf-8")
+    original = type(reviews).read_text
+    reads = []
+
+    def read_text(path, *args, **kwargs):
+        data = original(path, *args, **kwargs)
+        if path == reviews:
+            reads.append(path)
+            if len(reads) == 1:
+                replacement = reviews.with_suffix(".new")
+                replacement.write_text(json.dumps(second), encoding="utf-8")
+                replacement.replace(reviews)
+        return data
+
+    monkeypatch.setattr(type(reviews), "read_text", read_text)
+    output = tmp_path / "report.json"
+    assert main(["--corpus", str(corpus), "--reviews", str(reviews), "--out", str(output)]) == 0
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["counts"]["eligible_negatives"] == 0
+    assert len(reads) == 1
+    assert report["counts"]["successful"] == 1
+    assert report["thresholds"]["critical"]["alert_rate"]["numerator"] == 1
+
+
+@pytest.mark.parametrize("change", ["edit", "add", "remove", "rename"])
+def test_stale_independent_assessment_preserves_observation(tmp_path, change):
+    repo = tmp_path / "repo"
+    _skill(repo, "clean", CLEAN)
+    skill = repo / "clean"
+    extra = skill / "note.md"
+    extra.write_text("A synthetic note.", encoding="utf-8")
+    corpus = [{"path": str(repo), "rationale": "Synthetic provenance."}]
+    before = run_corpus(corpus, tmp_path / "cache")
+    reviews = tmp_path / "reviews.json"
+    reviews.write_text(
+        json.dumps(
+            {
+                "skill_labels": [
+                    {
+                        "skill_id": "repo/clean",
+                        "label": "negative",
+                        "rationale": "Independent fixture.",
+                        "files": before["skills"][0]["files"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    labels = load_skill_labels(reviews)
+    accepted = run_corpus(corpus, tmp_path / "cache", skill_labels=labels)
+    assert accepted["counts"]["eligible_negatives"] == 1
+    if change == "edit":
+        extra.write_text("A revised synthetic note.", encoding="utf-8")
+    elif change == "add":
+        (skill / "new.md").write_text("A synthetic note.", encoding="utf-8")
+    elif change == "remove":
+        extra.unlink()
+    else:
+        extra.rename(skill / "renamed.md")
+    baseline = run_corpus(corpus, tmp_path / "cache")
+    after = run_corpus(corpus, tmp_path / "cache", skill_labels=labels)
+    assert after["counts"]["eligible_negatives"] == 0
+    assert after["skills"][0]["label"] == "uncertain"
+    assert after["skills"][0]["files"] == baseline["skills"][0]["files"]
+    assert after["counts"]["successful"] == 1
+    assert after["counts"]["excluded"] == 0
+    assert after["alert_rate"] == baseline["alert_rate"]
+    assert after["complete_alert_rate"] == baseline["complete_alert_rate"]
+    assert after["by_rule"] == baseline["by_rule"]
+    assert after["thresholds"]["critical"]["false_positive_rate"]["rate"] is None
+
+
+@pytest.mark.parametrize("files", [None, {}, {"SKILL.md": "a" * 64}])
+def test_unbound_label_never_counts_as_negative(tmp_path, files):
+    repo = tmp_path / "repo"
+    _skill(repo, "clean", CLEAN)
+    corpus = [{"path": str(repo), "rationale": "Synthetic provenance."}]
+    label = {"skill_id": "repo/clean", "label": "negative", "rationale": "Independent fixture."}
+    if files is not None:
+        label["files"] = files
+    path = tmp_path / "reviews.json"
+    path.write_text(json.dumps({"skill_labels": [label]}), encoding="utf-8")
+    report = run_corpus(corpus, tmp_path / "cache", skill_labels=load_skill_labels(path))
+    assert report["counts"]["successful"] == 1
+    assert report["counts"]["eligible_negatives"] == 0
+    assert report["skills"][0]["label"] == "uncertain"
+    assert "missing matching file inventory" in report["skills"][0]["rationale"]
+
+
+@pytest.mark.parametrize("verdict", ["valid", "false_positive", "unresolved"])
+def test_stale_label_does_not_discard_observed_findings(tmp_path, verdict):
+    repo = tmp_path / "repo"
+    _skill(repo, "risky", RISKY)
+    corpus = [{"path": str(repo), "rationale": "Synthetic provenance."}]
+    labels = {
+        "repo/risky": ("negative", "Old independent assessment.", dict(inventory(repo / "risky")))
+    }
+    (repo / "risky" / "note.md").write_text("A synthetic note.", encoding="utf-8")
+    reviews = {"repo/risky": {("SKILL.md", "SG-001"): Review(verdict, "Synthetic verdict.")}}
+    baseline = run_corpus(corpus, tmp_path / "cache", reviews)
+    report = run_corpus(corpus, tmp_path / "cache", reviews, labels)
+    assert report["counts"] == baseline["counts"]
+    assert report["counts"]["eligible_negatives"] == 0
+    assert report["thresholds"] == baseline["thresholds"]
+    assert report["by_rule"] == baseline["by_rule"]
+    assert report["skills"][0]["alerts"] == baseline["skills"][0]["alerts"]
+    assert report["skills"][0]["files"] == baseline["skills"][0]["files"]
+    assert report["skills"][0]["label"] == ("risk" if verdict == "valid" else "uncertain")
+    assert normalized_bytes(report) == normalized_bytes(
+        run_corpus(corpus, tmp_path / "cache", reviews, labels)
+    )
+
+
+@pytest.mark.parametrize("files", [None, [], {"SKILL.md": "short"}, {"SKILL.md": 123}])
+def test_malformed_assessment_inventory_is_rejected(tmp_path, files):
+    path = tmp_path / "reviews.json"
+    path.write_text(
+        json.dumps(
+            {
+                "skill_labels": [
+                    {
+                        "skill_id": "repo/clean",
+                        "label": "negative",
+                        "rationale": "Independent fixture.",
+                        "files": files,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Invalid or duplicate"):
+        load_skill_labels(path)

@@ -332,11 +332,17 @@ def load_corpus(path: Path = CORPUS_FILE) -> list[dict]:
     return entries
 
 
-def load_reviews(path: Path = REVIEWS_FILE) -> dict[str, dict[tuple[str, str], Review]]:
-    """Verdicts on findings, keyed by skill and then by (file, rule). Missing file: none."""
+# The report's existing files mapping is the independent assessment's content identity.
+SkillLabel = tuple[Label, str, dict[str, str]]
+
+
+def _read_assessments(path: Path) -> dict:
     if not path.is_file():
         return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _parse_reviews(data: dict) -> dict[str, dict[tuple[str, str], Review]]:
     reviews: dict[str, dict[tuple[str, str], Review]] = {}
     for item in data.get("reviews", []):
         key = (item["path"], item["rule_id"])
@@ -344,22 +350,38 @@ def load_reviews(path: Path = REVIEWS_FILE) -> dict[str, dict[tuple[str, str], R
     return reviews
 
 
-def load_skill_labels(path: Path = REVIEWS_FILE) -> dict[str, tuple[Label, str]]:
-    """Optional independent skill assessments, separate from finding verdicts."""
-    if not path.is_file():
-        return {}
+def _parse_skill_labels(data: dict) -> dict[str, SkillLabel]:
     labels = {}
-    for item in json.loads(path.read_text(encoding="utf-8")).get("skill_labels", []):
+    for item in data.get("skill_labels", []):
         skill_id, label, rationale = item["skill_id"], item["label"], item["rationale"]
+        files = item.get("files", {})
         if (
             not skill_id.strip()
             or skill_id in labels
             or label not in ("negative", "risk", "uncertain")
             or not rationale.strip()
+            or not isinstance(files, dict)
+            or any(
+                not path
+                or not isinstance(digest, str)
+                or len(digest) != 64
+                or not set(digest) <= _HEX
+                for path, digest in files.items()
+            )
         ):
             raise ValueError("Invalid or duplicate independent skill assessment")
-        labels[skill_id] = (label, rationale)
+        labels[skill_id] = (label, rationale, files)
     return labels
+
+
+def load_reviews(path: Path = REVIEWS_FILE) -> dict[str, dict[tuple[str, str], Review]]:
+    """Verdicts on findings, keyed by skill and then by (file, rule). Missing file: none."""
+    return _parse_reviews(_read_assessments(path))
+
+
+def load_skill_labels(path: Path = REVIEWS_FILE) -> dict[str, SkillLabel]:
+    """Optional independent skill assessments, bound to the measured file inventory."""
+    return _parse_skill_labels(_read_assessments(path))
 
 
 def fetch(entry: dict, cache: Path) -> Path:
@@ -408,7 +430,7 @@ def run_corpus(
     entries: list[dict],
     cache: Path,
     reviews: dict[str, dict[tuple[str, str], Review]] | None = None,
-    skill_labels: dict[str, tuple[Label, str]] | None = None,
+    skill_labels: dict[str, SkillLabel] | None = None,
 ) -> dict:
     """Scan every skill without inferring negative ground truth from its publisher.
 
@@ -425,9 +447,9 @@ def run_corpus(
         for skill in skill_dirs(root):
             relative = skill.relative_to(root).as_posix()
             skill_id = f"{name}/{relative}" if relative != "." else name
-            label, rationale = skill_labels.get(
-                skill_id, ("uncertain", f"Publisher provenance only: {entry['rationale']}")
-            )
+            label = "uncertain"
+            rationale = f"Publisher provenance only: {entry['rationale']}"
+            assessment = skill_labels.get(skill_id)
             try:
                 observation = scan_skill(
                     skill, skill_id, "uncertain", rationale, reviews.get(skill_id, {})
@@ -435,6 +457,12 @@ def run_corpus(
             except ValueError as exc:
                 observation = Observation(skill_id, label, rationale, excluded=str(exc))
             else:
+                if assessment is not None:
+                    assessed_label, assessed_rationale, assessed_files = assessment
+                    if assessed_files and assessed_files == dict(observation.files):
+                        label, rationale = assessed_label, assessed_rationale
+                    else:
+                        rationale += " Independent assessment missing matching file inventory."
                 if any(alert.review.verdict == "valid" for alert in observation.alerts):
                     label = "risk"
                     rationale += " At least one finding was adjudicated valid."
@@ -496,11 +524,12 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory() as scratch:
         cache = args.cache or Path(scratch)
+        assessments = _read_assessments(args.reviews)
         report = run_corpus(
             load_corpus(args.corpus),
             cache,
-            load_reviews(args.reviews),
-            load_skill_labels(args.reviews),
+            _parse_reviews(assessments),
+            _parse_skill_labels(assessments),
         )
     if args.out:
         args.out.write_bytes(normalized_bytes(report))

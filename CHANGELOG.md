@@ -6,7 +6,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Fixed
 
-- Preserve corpus observations and alert-rate denominators when a finding is adjudicated valid; require independent negative labels instead of inferring safety from the publisher (#70, by @JoanAbad82).
+- Preserve corpus observations and alert-rate denominators when a finding is adjudicated valid; require content-bound independent negative labels and read adjudications from one document snapshot instead of inferring safety from the publisher (#70, by @JoanAbad82).
 
 ## [1.5.0] - 2026-12-13
 

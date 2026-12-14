@@ -8,6 +8,7 @@ from scripts.fp_benchmark import (
     CORPUS_FILE,
     Review,
     inventory,
+    load_assessments,
     load_corpus,
     load_reviews,
     load_skill_labels,
@@ -104,11 +105,11 @@ def test_reviews_turn_alerts_into_false_positives(tmp_path):
         encoding="utf-8",
     )
     corpus = load_corpus(_corpus(tmp_path, [{"path": str(repo), "rationale": "Test skills."}]))
-    reviews = load_reviews(reviews_file)
+    reviews, labels = load_assessments(reviews_file)
     unlabelled = run_corpus(corpus, tmp_path / "cache", reviews)
     assert unlabelled["counts"]["eligible_negatives"] == 0
     assert unlabelled["thresholds"]["critical"]["false_positive_rate"]["rate"] is None
-    report = run_corpus(corpus, tmp_path / "cache", reviews, load_skill_labels(reviews_file))
+    report = run_corpus(corpus, tmp_path / "cache", reviews, labels)
     rate = report["thresholds"]["critical"]["false_positive_rate"]
     assert (rate["numerator"], rate["denominator"]) == (1, 1)
 
@@ -116,6 +117,7 @@ def test_reviews_turn_alerts_into_false_positives(tmp_path):
 def test_missing_reviews_file_means_no_verdicts(tmp_path):
     assert load_reviews(tmp_path / "none.json") == {}
     assert load_skill_labels(tmp_path / "none.json") == {}
+    assert load_assessments(tmp_path / "none.json") == ({}, {})
 
 
 def test_markdown_summary_is_dated_and_lists_the_rates(tmp_path):
@@ -481,3 +483,59 @@ def test_malformed_assessment_inventory_is_rejected(tmp_path, files):
     )
     with pytest.raises(ValueError, match="Invalid or duplicate"):
         load_skill_labels(path)
+
+
+def test_python_workflow_reads_one_assessment_snapshot(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    _skill(repo, "risky", RISKY)
+    corpus = [{"path": str(repo), "rationale": "Synthetic provenance."}]
+    cache = tmp_path / "cache"
+    path = tmp_path / "reviews.json"
+    first = {
+        "reviews": [
+            {
+                "skill_id": "repo/risky",
+                "path": "SKILL.md",
+                "rule_id": "SG-001",
+                "verdict": "false_positive",
+                "rationale": "Synthetic verdict.",
+            }
+        ]
+    }
+    second = {
+        "skill_labels": [
+            {
+                "skill_id": "repo/risky",
+                "label": "negative",
+                "rationale": "Independent synthetic label.",
+                "files": dict(inventory(repo / "risky")),
+            }
+        ]
+    }
+    for document in (first, second):
+        path.write_text(json.dumps(document), encoding="utf-8")
+        report = run_corpus(corpus, cache, *load_assessments(path))
+        assert report["counts"]["eligible_negatives"] == 0
+        assert report["counts"]["successful"] == 1
+        assert report["thresholds"]["critical"]["alert_rate"]["numerator"] == 1
+
+    path.write_text(json.dumps(first), encoding="utf-8")
+    original_read = type(path).read_text
+    reads = []
+
+    def read_text(file, *args, **kwargs):
+        data = original_read(file, *args, **kwargs)
+        if file == path:
+            reads.append(file)
+            if len(reads) == 1:
+                replacement = path.with_suffix(".new")
+                replacement.write_text(json.dumps(second), encoding="utf-8")
+                replacement.replace(path)
+        return data
+
+    monkeypatch.setattr(type(path), "read_text", read_text)
+    report = run_corpus(corpus, cache, *load_assessments(path))
+    assert report["counts"]["successful"] == 1
+    assert report["thresholds"]["critical"]["alert_rate"]["numerator"] == 1
+    assert report["counts"]["eligible_negatives"] == 0
+    assert len(reads) == 1

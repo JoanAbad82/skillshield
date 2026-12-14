@@ -374,13 +374,21 @@ def _parse_skill_labels(data: dict) -> dict[str, SkillLabel]:
     return labels
 
 
+def load_assessments(
+    path: Path = REVIEWS_FILE,
+) -> tuple[dict[str, dict[tuple[str, str], Review]], dict[str, SkillLabel]]:
+    """Read both assessment components from one saved document snapshot."""
+    data = _read_assessments(path)
+    return _parse_reviews(data), _parse_skill_labels(data)
+
+
 def load_reviews(path: Path = REVIEWS_FILE) -> dict[str, dict[tuple[str, str], Review]]:
-    """Verdicts on findings, keyed by skill and then by (file, rule). Missing file: none."""
+    """Load verdicts only. Use load_assessments when both components are needed."""
     return _parse_reviews(_read_assessments(path))
 
 
 def load_skill_labels(path: Path = REVIEWS_FILE) -> dict[str, SkillLabel]:
-    """Optional independent skill assessments, bound to the measured file inventory."""
+    """Load labels only. Use load_assessments when both components are needed."""
     return _parse_skill_labels(_read_assessments(path))
 
 
@@ -524,12 +532,12 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory() as scratch:
         cache = args.cache or Path(scratch)
-        assessments = _read_assessments(args.reviews)
+        reviews, skill_labels = load_assessments(args.reviews)
         report = run_corpus(
             load_corpus(args.corpus),
             cache,
-            _parse_reviews(assessments),
-            _parse_skill_labels(assessments),
+            reviews,
+            skill_labels,
         )
     if args.out:
         args.out.write_bytes(normalized_bytes(report))
